@@ -1,0 +1,231 @@
+name: Build AR APK
+on: [push, workflow_dispatch]
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.7' }
+      - name: Write project
+        run: |
+          mkdir -p app/src/main/java/com/jarvis/ar
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          echo 'android.useAndroidX=true' > gradle.properties
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'com.jarvis.ar'
+              compileSdk 34
+              defaultConfig { applicationId 'com.jarvis.ar'; minSdk 24; targetSdk 34; versionCode 1; versionName '1' }
+          }
+          dependencies { implementation 'com.google.ar:core:1.48.0' }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.CAMERA"/>
+              <uses-feature android:name="android.hardware.camera.ar" android:required="true"/>
+              <application android:label="Jarvis AR" android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
+                  <meta-data android:name="com.google.ar.core" android:value="required"/>
+                  <activity android:name=".MainActivity" android:exported="true" android:screenOrientation="landscape">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/jarvis/ar/MainActivity.java <<'EOF'
+          package com.jarvis.ar;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.opengl.*;
+          import android.os.*;
+          import android.view.WindowManager;
+          import android.widget.*;
+          import com.google.ar.core.*;
+          import java.nio.*;
+          import javax.microedition.khronos.egl.EGLConfig;
+          import javax.microedition.khronos.opengles.GL10;
+
+          public class MainActivity extends Activity implements GLSurfaceView.Renderer {
+              GLSurfaceView gl; TextView info; Session session; Anchor anchor;
+              int bg, obj, tex, w, h; boolean asked, install = true; volatile boolean replace;
+              final float[] view = new float[16], proj = new float[16], base = new float[16], model = new float[16], mvp = new float[16];
+              final FloatBuffer quad = buf(new float[]{-1,-1, 1,-1, -1,1, 1,1}), uv = buf(new float[8]);
+              FloatBuffer cube;
+
+              static FloatBuffer buf(float[] a) {
+                  FloatBuffer b = ByteBuffer.allocateDirect(a.length * 4).order(ByteOrder.nativeOrder()).asFloatBuffer();
+                  b.put(a).position(0);
+                  return b;
+              }
+
+              @Override protected void onCreate(Bundle s) {
+                  super.onCreate(s);
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                  gl = new GLSurfaceView(this);
+                  gl.setEGLContextClientVersion(2);
+                  gl.setRenderer(this);
+                  gl.setOnClickListener(v -> replace = true);
+                  info = new TextView(this);
+                  info.setTextSize(20); info.setTextColor(0xffffffff); info.setShadowLayer(4, 0, 0, 0xff000000);
+                  FrameLayout f = new FrameLayout(this);
+                  f.addView(gl); f.addView(info);
+                  setContentView(f);
+              }
+
+              @Override protected void onResume() {
+                  super.onResume();
+                  if (checkSelfPermission(Manifest.permission.CAMERA) != 0) {
+                      if (asked) finish();
+                      else { asked = true; requestPermissions(new String[]{Manifest.permission.CAMERA}, 1); }
+                      return;
+                  }
+                  try {
+                      if (session == null) {
+                          if (ArCoreApk.getInstance().requestInstall(this, install) == ArCoreApk.InstallStatus.INSTALL_REQUESTED) { install = false; return; }
+                          session = new Session(this);
+                          Config c = new Config(session);
+                          c.setUpdateMode(Config.UpdateMode.LATEST_CAMERA_IMAGE);
+                          c.setFocusMode(Config.FocusMode.AUTO);
+                          session.configure(c);
+                      }
+                      session.resume();
+                      gl.onResume();
+                  } catch (Exception e) { info.setText("AR error: " + e); session = null; }
+              }
+
+              @Override protected void onPause() {
+                  super.onPause();
+                  if (session != null) { gl.onPause(); session.pause(); }
+              }
+
+              static int program(String vs, String fs) {
+                  int p = GLES20.glCreateProgram();
+                  String[] src = {vs, fs};
+                  int[] type = {GLES20.GL_VERTEX_SHADER, GLES20.GL_FRAGMENT_SHADER};
+                  for (int i = 0; i < 2; i++) {
+                      int s = GLES20.glCreateShader(type[i]);
+                      GLES20.glShaderSource(s, src[i]);
+                      GLES20.glCompileShader(s);
+                      GLES20.glAttachShader(p, s);
+                  }
+                  GLES20.glLinkProgram(p);
+                  return p;
+              }
+
+              @Override public void onSurfaceCreated(GL10 g, EGLConfig c) {
+                  int[] t = new int[1];
+                  GLES20.glGenTextures(1, t, 0);
+                  tex = t[0];
+                  GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, tex);
+                  GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
+                  bg = program("attribute vec2 p; attribute vec2 t; varying vec2 v; void main(){v=t; gl_Position=vec4(p,0.,1.);}",
+                      "#extension GL_OES_EGL_image_external : require\nprecision mediump float; uniform samplerExternalOES s; varying vec2 v; void main(){gl_FragColor=texture2D(s,v);}");
+                  obj = program("uniform mat4 m; attribute vec3 p; attribute float l; varying float v; void main(){v=l; gl_Position=m*vec4(p,1.);}",
+                      "precision mediump float; uniform vec3 c; varying float v; void main(){gl_FragColor=vec4(c*v,1.);}");
+                  // unit cube: 6 faces, each with its own brightness
+                  float[] d = new float[144];
+                  int[][] corner = {{-1,-1},{1,-1},{1,1},{-1,-1},{1,1},{-1,1}};
+                  float[] light = {.7f, .85f, .45f, 1f, .6f, .9f};
+                  int n = 0;
+                  for (int face = 0; face < 6; face++)
+                      for (int[] k : corner) {
+                          float[] q = new float[3];
+                          int axis = face / 2;
+                          q[axis] = face % 2 == 0 ? -.5f : .5f;
+                          q[(axis + 1) % 3] = k[0] * .5f;
+                          q[(axis + 2) % 3] = k[1] * .5f;
+                          d[n++] = q[0]; d[n++] = q[1]; d[n++] = q[2]; d[n++] = light[face];
+                      }
+                  cube = buf(d);
+              }
+
+              @Override public void onSurfaceChanged(GL10 g, int width, int height) {
+                  w = width; h = height;
+                  GLES20.glViewport(0, 0, w, h);
+              }
+
+              void part(float x, float y, float z, float sx, float sy, float sz, int rgb) {
+                  float[] m = base.clone();
+                  Matrix.translateM(m, 0, x, y, z);
+                  Matrix.scaleM(m, 0, sx, sy, sz);
+                  Matrix.multiplyMM(model, 0, view, 0, m, 0);
+                  Matrix.multiplyMM(mvp, 0, proj, 0, model, 0);
+                  GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(obj, "m"), 1, false, mvp, 0);
+                  GLES20.glUniform3f(GLES20.glGetUniformLocation(obj, "c"), (rgb >> 16 & 255) / 255f, (rgb >> 8 & 255) / 255f, (rgb & 255) / 255f);
+                  GLES20.glDrawArrays(GLES20.GL_TRIANGLES, 0, 36);
+              }
+
+              void attrib(int prog, String name, int size, int stride, FloatBuffer data, int offset) {
+                  int a = GLES20.glGetAttribLocation(prog, name);
+                  data.position(offset);
+                  GLES20.glVertexAttribPointer(a, size, GLES20.GL_FLOAT, false, stride, data);
+                  GLES20.glEnableVertexAttribArray(a);
+              }
+
+              void say(String s) { runOnUiThread(() -> info.setText(s)); }
+
+              @Override public void onDrawFrame(GL10 g) {
+                  GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT | GLES20.GL_DEPTH_BUFFER_BIT);
+                  if (session == null) return;
+                  try {
+                      session.setCameraTextureName(tex);
+                      session.setDisplayGeometry(getWindowManager().getDefaultDisplay().getRotation(), w, h);
+                      Frame frame = session.update();
+                      quad.position(0); uv.position(0);
+                      frame.transformCoordinates2d(Coordinates2d.OPENGL_NORMALIZED_DEVICE_COORDINATES, quad, Coordinates2d.TEXTURE_NORMALIZED, uv);
+                      GLES20.glDisable(GLES20.GL_DEPTH_TEST);
+                      GLES20.glUseProgram(bg);
+                      attrib(bg, "p", 2, 0, quad, 0);
+                      attrib(bg, "t", 2, 0, uv, 0);
+                      GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, tex);
+                      GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
+
+                      Camera cam = frame.getCamera();
+                      if (cam.getTrackingState() != TrackingState.TRACKING) { say("Phone ni nemmadiga kadapandi"); return; }
+                      if (replace) { replace = false; if (anchor != null) anchor.detach(); anchor = null; }
+                      if (anchor == null)
+                          for (HitResult hit : frame.hitTest(w / 2f, h / 2f)) {
+                              Trackable tr = hit.getTrackable();
+                              if (tr instanceof Plane && ((Plane) tr).getType() == Plane.Type.HORIZONTAL_UPWARD_FACING && ((Plane) tr).isPoseInPolygon(hit.getHitPose())) {
+                                  anchor = hit.createAnchor();
+                                  break;
+                              }
+                          }
+                      if (anchor == null) { say("Nela leda table vaipu chudandi"); return; }
+                      say("Engine chuttu nadavandi. Screen tap: malli pettadam");
+                      cam.getViewMatrix(view, 0);
+                      cam.getProjectionMatrix(proj, 0, .05f, 100f);
+                      anchor.getPose().toMatrix(base, 0);
+                      GLES20.glEnable(GLES20.GL_DEPTH_TEST);
+                      GLES20.glUseProgram(obj);
+                      attrib(obj, "p", 3, 16, cube, 0);
+                      attrib(obj, "l", 1, 16, cube, 3);
+                      part(0, .10f, 0, .60f, .16f, .24f, 0x6b7580);
+                      part(0, .42f, 0, .60f, .06f, .22f, 0xc0392b);
+                      part(0, .05f, 0, .70f, .04f, .04f, 0xd0d0d0);
+                      part(-.35f, .08f, 0, .04f, .16f, .16f, 0x30343a);
+                      part(.35f, .08f, 0, .04f, .16f, .16f, 0x30343a);
+                      double t = SystemClock.uptimeMillis() * .006;
+                      for (int i = 0; i < 4; i++) {
+                          float x = -.22f + i * .147f;
+                          float y = .29f + .06f * (float) Math.sin(t + (i == 1 || i == 2 ? Math.PI : 0));
+                          part(x, y, 0, .10f, .07f, .10f, 0xe0b050);
+                          part(x, y - .09f, 0, .02f, .12f, .02f, 0xb0b0b0);
+                      }
+                  } catch (Exception e) { say("Error: " + e); }
+              }
+          }
+          EOF
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with: { name: jarvis-ar-apk, path: app/build/outputs/apk/debug/app-debug.apk }
